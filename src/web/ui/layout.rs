@@ -201,6 +201,15 @@ fn sidebar(viewer: Option<&User>, current_path: &str) -> Markup {
                                     span class="truncate" { (user.name()) }
                                 }
                             }
+                            li {
+                                a href="/notices" aria-current=[current("/notices")] class=(SIDEBAR_LINK) {
+                                    (icon(icons::BELL, SIDEBAR_ICON))
+                                    span { "Notices" }
+                                    @if user.unread_notices {
+                                        span class="ml-auto text-meta text-brand" { "Unread" }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -222,6 +231,7 @@ fn sidebar(viewer: Option<&User>, current_path: &str) -> Markup {
                     (link("/about/recognized", icons::CHECK, "Build Analysis", current("/about/recognized")))
                     (link("/about/credits", icons::HEART, "Credits", current("/about/credits")))
                     @if viewer.is_some_and(User::can_delete) {
+                        (link("/reports", icons::FLAG, "Build reports", current("/reports")))
                         (link("/log", icons::ACTIVITY, "Moderation log", current("/log")))
                     }
                     @if viewer.is_some_and(User::is_admin) {

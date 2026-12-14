@@ -68,6 +68,23 @@ for (const image of document.querySelectorAll("img[data-thumbnail]")) {
   if (image.complete && !image.naturalWidth) retryThumbnail(image);
 }
 
+// Large schematics start with an inert viewer. Only the button mounts its
+// canvas and imports the code that loads the renderer and the schematic.
+document.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-load-viewer]");
+  if (!button) return;
+  const gate = button.closest("[data-viewer-gate]");
+  const contents = gate.querySelector("template").content.cloneNode(true);
+  const canvas = contents.querySelector("#viewer");
+  const status = contents.querySelector("#viewer-status");
+  gate.replaceWith(contents);
+  canvas.focus({ preventScroll: true });
+  import(button.dataset.loadViewer).catch((error) => {
+    status.hidden = false;
+    status.textContent = `Could not load the 3D viewer: ${error.message}`;
+  });
+});
+
 const notice = document.getElementById("notice");
 
 // Says `text` in the page's one status region, outside every swap.
@@ -219,6 +236,7 @@ document.addEventListener("fx:after", (event) => {
   // an earlier try said.
   if (response.status === 204 && event.target.matches("[data-close-when-done]")) {
     cfg.target.replaceChildren();
+    if (event.target.matches("form")) event.target.reset();
     event.target.closest("dialog")?.close();
   }
   // Nothing to change, or nowhere left to change it.
@@ -482,7 +500,13 @@ const closeMenus = (except) => {
 document.addEventListener("click", (event) => {
   const menu = event.target.closest("details[data-menu]");
   closeMenus(menu);
-  if (menu && event.target.closest("a, button")) menu.open = false;
+  const choice = event.target.closest("a, button");
+  if (!menu || !choice) return;
+  menu.open = false;
+  if (choice.matches('button[command="show-modal"]')) {
+    const dialog = document.getElementById(choice.getAttribute("commandfor"));
+    dialog?.addEventListener("close", () => menu.querySelector("summary").focus(), { once: true });
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
@@ -563,9 +587,12 @@ document.addEventListener("submit", async (event) => {
   try {
     // Its attribute, as a field named `action` hides the property.
     const action = new URL(form.getAttribute("action") ?? "", location.href);
+    const fields = new FormData(form, submitter);
     response = await fetch(action, {
       method: "post",
-      body: new FormData(form, submitter),
+      body: form.enctype === "multipart/form-data"
+        ? fields
+        : new URLSearchParams(fields),
     });
   } catch {
     return asForms();

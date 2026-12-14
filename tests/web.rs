@@ -164,6 +164,104 @@ impl Site {
     }
 }
 
+#[tokio::test]
+async fn only_staff_can_review_visible_reports_and_the_first_decision_stands() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "owner").await;
+    let mod_user = common::sign_in(&site.db, "2", "alex").await;
+    let admin = common::sign_in(&site.db, "3", "admin").await;
+    let reporter = common::sign_in(&site.db, "4", "steve").await;
+    User::set_role(&site.db, mod_user.id, Role::Mod)
+        .await
+        .unwrap();
+    User::set_role(&site.db, admin.id, Role::Admin)
+        .await
+        .unwrap();
+    let mods = site.session(&mod_user).await;
+    let admins = site.session(&admin).await;
+    let owners = site.session(&owner).await;
+    let id = site.adder(&owner).await;
+    for (by, reason) in [(reporter.id, "metadata"), (owner.id, "credit")] {
+        sqlx::query("INSERT INTO build_report(build_id,reporter,reason,details,created_at) VALUES(?,?,?,'Needs <review>','2026-12-10T12:00:00Z')")
+            .bind(&id).bind(by).bind(reason).execute(&site.db).await.unwrap();
+    }
+    let action = "/reports/1";
+    assert_eq!(
+        site.get("/reports", Some(&owners)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        site.form(action, &owners, "status=resolved").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = site.get("/reports", Some(&mods)).await;
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    let list = response.text().await.unwrap();
+    assert!(list.contains("2 matching reports"));
+    assert_eq!(list.matches("Edit build").count(), 1);
+    assert!(list.contains("Needs &lt;review&gt;"));
+    let query =
+        "/reports?reason=metadata&reporter=Steve&from=2026-12-10&to=2026-12-10";
+    let filtered = site.get(query, Some(&mods)).await.text().await.unwrap();
+    assert!(filtered.contains("1 matching report"));
+    assert!(!filtered.contains("/reports/2?"));
+    for visibility in [Visibility::Private, Visibility::Unlisted] {
+        builds::set_visibility(&site.db, &id, visibility)
+            .await
+            .unwrap();
+        let hidden = site
+            .get("/reports", Some(&mods))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(hidden.contains("No matching reports"));
+        assert!(!hidden.contains(&id));
+        assert!(!hidden.contains("Needs"));
+        assert_eq!(
+            site.form(action, &mods, "status=resolved").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let visible = site
+            .get("/reports", Some(&admins))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(visible.contains("2 matching reports"));
+    }
+    assert_eq!(
+        site.form(action, &admins, "status=dismissed")
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    builds::set_visibility(&site.db, &id, Visibility::Public)
+        .await
+        .unwrap();
+    assert_eq!(
+        site.form(action, &mods, "status=resolved").await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        site.form("/reports/2", &mods, "status=resolved")
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let reviewed = site
+        .get("/reports?status=dismissed", Some(&mods))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(reviewed.contains("Reviewed by admin"));
+    assert!(reviewed.contains("1 matching report"));
+}
+
 /// Where a redirect sends the browser.
 fn location(response: &reqwest::Response) -> &str {
     response
@@ -520,9 +618,76 @@ async fn a_visitor_signed_out_sees_the_viewer_but_not_a_download() {
     assert_eq!(preview.status(), StatusCode::OK);
     let page = site.get(&format!("/schematics/{id}"), None).await;
     let page = page.text().await.unwrap();
+    assert!(page.contains(r#"<script type="module" src="/viewer.js?v="#));
+    assert!(!page.contains("Load 3D viewer"));
     assert!(page.contains("Sign in to download"));
     assert!(!page.contains(r#"commandfor="download" command="show-modal""#));
     assert_eq!(downloads(&site.db, &id).await, Vec::new());
+}
+
+#[tokio::test]
+async fn large_schematics_require_opt_in_on_detail_edit_and_diff_pages() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "steve").await;
+    let id = site.adder(&owner).await;
+    let build = format!("/schematics/{id}");
+    let original = versions::data(&site.db, &id, 1).await.unwrap().unwrap();
+    let blocks = app::schem::Blocks::read(&original).unwrap();
+    let grid: std::collections::HashMap<_, _> = blocks
+        .iter()
+        .filter(|&(_, block)| block != app::schem::AIR)
+        .map(|(pos, block)| (pos, block.to_owned()))
+        .collect();
+    let large =
+        app::schem::rebox(&original, &grid, [0; 3], [50, 20, 101]).unwrap();
+    // Keep the measured size small while giving the viewer a large box.
+    sqlx::query(
+        "UPDATE build_version SET data = ? WHERE build_id = ? AND version = 1",
+    )
+    .bind(large)
+    .bind(&id)
+    .execute(&site.db)
+    .await
+    .unwrap();
+
+    let owners = site.session(&owner).await;
+    for path in [build.clone(), format!("{build}/edit")] {
+        let response = site.get(&path, Some(&owners)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page = response.text().await.unwrap();
+        assert!(page.contains(&format!(
+            r#"<img data-thumbnail src="{build}/thumbnail.webp?v="#
+        )));
+        assert!(
+            page.contains(
+                "20×50×101 H×W×D · 101,000 blocks in the bounding box"
+            )
+        );
+        assert!(page.contains("may slow down or freeze your browser"));
+        assert!(page.contains("Load 3D viewer"));
+        assert!(!page.contains(r#"<script type="module" src="/viewer.js?v="#));
+        assert!(page.contains(r#"<template><div class="relative h-[60vh]"#));
+        assert!(
+            page.contains(&format!(
+                r#"data-src="{build}/download?preview=yes"#
+            ))
+        );
+        if path == build {
+            assert!(
+                page.contains(r#"commandfor="download" command="show-modal""#)
+            );
+        }
+    }
+
+    second_version(&site.db, &id).await;
+    let response = site.get(&format!("{build}/diff"), None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let page = response.text().await.unwrap();
+    assert!(page.contains("Load 3D viewer"));
+    assert!(!page.contains(r#"<script type="module" src="/viewer.js?v="#));
+    assert!(page.contains(&format!(
+        r#"data-before="{build}/diff/before?from=1&amp;to=2&amp;preview=yes""#
+    )));
 }
 
 #[tokio::test]
@@ -899,6 +1064,183 @@ async fn hidden_builds_can_be_bulk_edited_only_by_uploaders_and_admins() {
         .await;
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
     }
+}
+
+#[tokio::test]
+async fn staff_visibility_holds_protect_builds_until_admin_release() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "steve").await;
+    let moderator = common::sign_in(&site.db, "2", "alex").await;
+    User::set_role(&site.db, moderator.id, Role::Mod)
+        .await
+        .unwrap();
+    let admin = common::sign_in(&site.db, "3", "herobrine").await;
+    User::set_role(&site.db, admin.id, Role::Admin)
+        .await
+        .unwrap();
+    let owners = site.session(&owner).await;
+    let mods = site.session(&moderator).await;
+    let admins = site.session(&admin).await;
+    let id = site.adder(&owner).await;
+    let edit = format!("/schematics/{id}/edit");
+
+    let hidden = site
+        .multipart(
+            &edit,
+            &mods,
+            &[
+                ("category", "adder"),
+                ("orientation", "horz"),
+                ("visibility", "private"),
+                ("reason", "  Verifying provenance  "),
+            ],
+        )
+        .await;
+    assert_eq!(hidden.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&hidden), "/builds");
+    let visibility = [
+        ("category", "adder"),
+        ("orientation", "horz"),
+        ("visibility", "public"),
+    ];
+    assert_eq!(
+        site.multipart(&edit, &owners, &visibility).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        bulk_edit(&site, &[&id], "visibility", "public", Some(&owners))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        site.delete(&id, &owners).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let mod_log = site.get("/log", Some(&mods)).await.text().await.unwrap();
+    assert!(!mod_log.contains(&id));
+    let admin_log = site.get("/log", Some(&admins)).await.text().await.unwrap();
+    assert!(admin_log.contains("Verifying provenance"));
+
+    assert_eq!(
+        site.get("/notices", None).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    let other_inbox = site
+        .get("/notices", Some(&mods))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(!other_inbox.contains("Verifying provenance"));
+    let inbox = site.get("/notices", Some(&owners)).await;
+    assert_eq!(inbox.headers()[header::CACHE_CONTROL], "private, no-store");
+    let inbox = inbox.text().await.unwrap();
+    assert!(inbox.contains("Verifying provenance"));
+    assert!(inbox.contains(&id));
+    assert!(inbox.contains("Unread"));
+
+    let release = format!("/log/visibility/{id}/release");
+    assert_eq!(
+        site.form(&release, &mods, "").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        site.form(&release, &admins, "reason=Verified")
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        site.multipart(&edit, &owners, &visibility).await.status(),
+        StatusCode::SEE_OTHER
+    );
+
+    let read = site.form("/notices/read", &owners, "through=9999").await;
+    assert_eq!(read.status(), StatusCode::SEE_OTHER);
+    let inbox = site
+        .get("/notices", Some(&owners))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(inbox.contains("Verified"));
+    assert!(!inbox.contains("Unread"));
+}
+
+#[tokio::test]
+async fn staff_bulk_actions_and_restoration_send_notices() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "steve").await;
+    let admin = common::sign_in(&site.db, "2", "alex").await;
+    User::set_role(&site.db, admin.id, Role::Admin)
+        .await
+        .unwrap();
+    let owners = site.session(&owner).await;
+    let admins = site.session(&admin).await;
+    let id = site.adder(&owner).await;
+    for body in [
+        format!(
+            "id={id}&action=visibility&visibility=unlisted&visibility_reason=Review+requested"
+        ),
+        format!(
+            "id={id}&action=visibility&visibility=public&visibility_reason=Review+complete"
+        ),
+        format!("id={id}&action=delete&delete_reason=Duplicate+entry"),
+    ] {
+        assert_eq!(
+            site.form("/builds/edit", &admins, &body).await.status(),
+            StatusCode::SEE_OTHER
+        );
+    }
+    assert_eq!(
+        site.form(&format!("/log/deletions/{id}/restore"), &admins, "")
+            .await
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+    let stored = builds::get(&site.db, &id).await.unwrap().unwrap();
+    assert_eq!(stored.entry.visibility, Visibility::Public);
+    assert!(!stored.entry.visibility_held);
+    let inbox = site
+        .get("/notices", Some(&owners))
+        .await
+        .text()
+        .await
+        .unwrap();
+    for text in [
+        "Review requested",
+        "Review complete",
+        "Duplicate entry",
+        "Staff restored",
+    ] {
+        assert!(inbox.contains(text), "{text}");
+    }
+
+    assert_eq!(
+        site.form(
+            &format!("/schematics/{id}/delete"),
+            &admins,
+            "reason=Needs+correction"
+        )
+        .await
+        .status(),
+        StatusCode::SEE_OTHER
+    );
+    let log = site
+        .get("/log?show=deletions", Some(&admins))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(log.contains("Needs correction"));
+    let inbox = site
+        .get("/notices", Some(&owners))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(inbox.contains("Needs correction"));
 }
 
 #[tokio::test]
@@ -1595,4 +1937,181 @@ async fn dated_log_pages_keep_the_total_and_every_edit_in_a_batch() {
     assert!(last.contains("batch-001"));
     assert!(last.contains("batch-002"));
     assert!(!last.contains("before="));
+}
+
+#[tokio::test]
+async fn signed_in_viewers_can_report_only_public_live_builds() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "steve").await;
+    let viewer = common::sign_in(&site.db, "2", "alex").await;
+    let owner_session = site.session(&owner).await;
+    let viewer_session = site.session(&viewer).await;
+    let id = site.adder(&owner).await;
+    let page = format!("/schematics/{id}");
+    let path = format!("{page}/report");
+    let body = "reason=credit&details=Author+credit+is+missing";
+
+    let signed_out = site.get(&page, None).await.text().await.unwrap();
+    assert!(!signed_out.contains("Report build"));
+    let refused = site.ask(reqwest::Method::POST, &path, None).await;
+    assert_eq!(location(&refused), "/sessions/new");
+
+    let offered = site
+        .get(&page, Some(&viewer_session))
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(offered.contains("Report build"));
+    assert!(offered.contains(r#"aria-labelledby="report-build-heading""#));
+    assert!(!offered.contains("Edit details"));
+
+    for visibility in [Visibility::Unlisted, Visibility::Private] {
+        builds::set_visibility(&site.db, &id, visibility)
+            .await
+            .unwrap();
+        let hidden = site
+            .get(&page, Some(&owner_session))
+            .await
+            .text()
+            .await
+            .unwrap();
+        assert!(!hidden.contains("Report build"));
+        let response = site.form(&path, &owner_session, body).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    builds::set_visibility(&site.db, &id, Visibility::Public)
+        .await
+        .unwrap();
+    assert!(builds::delete(&site.db, &id, owner.id).await.unwrap());
+    let response = site.form(&path, &viewer_session, body).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn build_reports_validate_and_deduplicate_concurrent_submissions() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "steve").await;
+    let viewer = common::sign_in(&site.db, "2", "alex").await;
+    let cookie = site.session(&viewer).await;
+    let id = site.adder(&owner).await;
+    let path = format!("/schematics/{id}/report");
+    for (body, message) in [
+        ("reason=fake&details=Explain", "Choose a reason"),
+        ("reason=other&details=+++", "Enter an explanation"),
+        (
+            "reason=other&details=Explain&evidence=javascript%3Aalert%281%29",
+            "Enter a complete HTTPS or HTTP evidence URL",
+        ),
+        (
+            "reason=other&details=Explain&evidence=https%3A%2F%2Fuser%40example.test",
+            "Enter a complete HTTPS or HTTP evidence URL",
+        ),
+    ] {
+        let invalid = site.form(&path, &cookie, body).await;
+        assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(invalid.text().await.unwrap().contains(message));
+    }
+    let body = "reason=metadata&details=+Check+the+width.+&evidence=https%3A%2F%2FEXAMPLE.TEST%2Fbuild";
+    let cross_site = site
+        .client
+        .post(format!("{}{path}", site.base))
+        .header(header::COOKIE, &cookie)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("Sec-Fetch-Site", "cross-site")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+
+    let send = || {
+        site.client
+            .post(format!("{}{path}", site.base))
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header("FX-Request", "true")
+            .body(body)
+            .send()
+    };
+    let (first, second) = tokio::join!(send(), send());
+    let mut notices = Vec::new();
+    for response in [first.unwrap(), second.unwrap()] {
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        notices
+            .push(response.headers()["fx-notice"].to_str().unwrap().to_owned());
+    }
+    notices.sort();
+    assert_eq!(
+        notices,
+        [
+            "Report submitted. A moderator will review it.",
+            "You already have an open report for this build.",
+        ]
+    );
+    let saved: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT reporter, reason, details, evidence FROM build_report WHERE build_id = ?",
+    )
+    .bind(&id)
+    .fetch_all(&site.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        vec![(
+            viewer.id,
+            "metadata".to_owned(),
+            "Check the width.".to_owned(),
+            Some("https://example.test/build".to_owned()),
+        )]
+    );
+}
+
+#[tokio::test]
+async fn report_rate_limit_is_per_account_and_expires() {
+    let site = Site::start().await;
+    let owner = common::sign_in(&site.db, "1", "steve").await;
+    let viewer = common::sign_in(&site.db, "2", "alex").await;
+    let id = site.adder(&owner).await;
+    let path = format!("/schematics/{id}/report");
+    let body = "reason=evaluation&details=The+outputs+look+wrong.";
+    let viewer_session = site.session(&viewer).await;
+    let owner_session = site.session(&owner).await;
+    for _ in 0..5 {
+        sqlx::query(
+            "INSERT INTO build_report (build_id, reporter, reason, details, status)
+             VALUES (?, ?, 'other', 'Previously reviewed', 'dismissed')",
+        )
+        .bind(&id)
+        .bind(viewer.id)
+        .execute(&site.db)
+        .await
+        .unwrap();
+    }
+    let limited = site.form(&path, &viewer_session, body).await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        limited
+            .text()
+            .await
+            .unwrap()
+            .contains("five reports in 24 hours")
+    );
+    let independent = site.form(&path, &owner_session, body).await;
+    assert_eq!(independent.status(), StatusCode::OK);
+    assert!(
+        independent
+            .text()
+            .await
+            .unwrap()
+            .contains("Report submitted")
+    );
+
+    sqlx::query("UPDATE build_report SET created_at = '2020-01-01T00:00:00Z' WHERE id = 1")
+        .execute(&site.db)
+        .await
+        .unwrap();
+    let recovered = site.form(&path, &viewer_session, body).await;
+    assert_eq!(recovered.status(), StatusCode::OK);
+    assert!(recovered.text().await.unwrap().contains("Report submitted"));
 }

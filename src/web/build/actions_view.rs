@@ -1,15 +1,16 @@
 //! What a viewer can do with a build from its page: favourite it,
 //! download it as they choose, and, for those who may, edit, merge, or
-//! delete it.
+//! delete it. Signed-in viewers can also report public builds.
 
 use maud::{Markup, html};
 
 use crate::{
     account::User,
-    build::Build,
+    build::{Build, Visibility},
     web::{
-        build::{detail_view::ColoursShown, download::Colours},
+        build::{detail_view::ColoursShown, download::Colours, report_view},
         href,
+        moderation::notices::reason_field,
         ui::{
             CHOICE, MENU_ITEM, SECTION_TITLE, SWITCHES, dialog,
             icons::{self, icon},
@@ -49,10 +50,8 @@ pub fn favorite_button(path: &str, favorited: bool, count: i64) -> Markup {
     }
 }
 
-/// What else the viewer may do with build `s`, at `path`, under one button:
-/// edit it, upload a new version, or delete it, going back to `from`, the
-/// listing the viewer came from. Nothing for a viewer who may do none of
-/// them.
+/// The viewer's actions for build `s`, at `path`. Deleting returns to
+/// `from`, the listing the viewer came from.
 pub(crate) fn actions_menu(
     s: &Build,
     viewer: Option<&User>,
@@ -64,8 +63,12 @@ pub(crate) fn actions_menu(
     let merges =
         uploads && viewer.is_some_and(|v| v.can_delete() && v.may_delete(s));
     let deletes = viewer.is_some_and(|v| v.may_delete(s));
+    let reports = viewer.is_some() && s.entry.visibility == Visibility::Public;
+    let staff = viewer.is_some_and(|v| v.moderates(s));
+    let releases =
+        s.entry.visibility_held && viewer.is_some_and(User::is_admin);
     html! {
-        @if edits || merges || deletes {
+        @if edits || merges || deletes || reports || releases {
             (more_actions(&html! {
                 @if edits {
                     a href={ (path) "/edit" } class={ (MENU_ITEM) " text-ink" } { (icon(icons::PENCIL, "size-4 text-muted")) "Edit details" }
@@ -79,6 +82,18 @@ pub(crate) fn actions_menu(
                         (icon(icons::MERGE, "size-4 text-muted")) "Merge into another build"
                     }
                 }
+                @if reports {
+                    button type="button" commandfor="report-build" command="show-modal" aria-haspopup="dialog"
+                        class={ (MENU_ITEM) " cursor-pointer text-ink" } {
+                        (icon(icons::FLAG, "size-4 text-muted")) "Report build"
+                    }
+                }
+                @if releases {
+                    button type="button" commandfor="release-visibility" command="show-modal"
+                        class={ (MENU_ITEM) " cursor-pointer text-ink" } {
+                        (icon(icons::LOCK, "size-4 text-muted")) "Release visibility hold"
+                    }
+                }
                 @if deletes {
                     button type="button" commandfor="delete" command="show-modal"
                         class={ (MENU_ITEM) " cursor-pointer text-danger" } {
@@ -89,8 +104,14 @@ pub(crate) fn actions_menu(
             @if merges {
                 (merge_dialog(s))
             }
+            @if reports {
+                (report_view::dialog(path))
+            }
             @if deletes {
-                (delete_dialog(s, from))
+                (delete_dialog(s, from, staff))
+            }
+            @if releases {
+                (release_dialog(s))
             }
         }
     }
@@ -125,7 +146,7 @@ fn merge_dialog(s: &Build) -> Markup {
 
 /// The confirmation before deleting a build, which then goes back
 /// to `from`, the listing the viewer came from, else home.
-fn delete_dialog(s: &Build, from: Option<&str>) -> Markup {
+fn delete_dialog(s: &Build, from: Option<&str>, staff: bool) -> Markup {
     html! {
         dialog id="delete" aria-labelledby="delete-heading"
             class="dialog w-full max-w-form" {
@@ -135,9 +156,28 @@ fn delete_dialog(s: &Build, from: Option<&str>) -> Markup {
                 }
                 h2 id="delete-heading" class=(SECTION_TITLE) { "Delete " (s.name()) "?" }
                 p { "It is taken off the site. An admin can restore it." }
+                @if staff { (reason_field("reason", None, "")) }
                 div class="flex items-center gap-4" {
                     button type="submit" class="btn btn-danger" { "Delete" }
                     (dialog::close("delete", "Cancel"))
+                }
+            }
+        }
+    }
+}
+
+fn release_dialog(s: &Build) -> Markup {
+    html! {
+        dialog id="release-visibility" aria-labelledby="release-visibility-heading"
+            class="dialog w-full max-w-form" {
+            form action={ "/log/visibility/" (s.id) "/release" } method="post"
+                data-step class="flex flex-col gap-4" {
+                h2 id="release-visibility-heading" class=(SECTION_TITLE) { "Release visibility hold?" }
+                p { "The uploader will be able to change this build’s visibility." }
+                (reason_field("reason", None, ""))
+                div class="flex items-center gap-4" {
+                    button type="submit" class="btn btn-primary" { "Release hold" }
+                    (dialog::close("release-visibility", "Cancel"))
                 }
             }
         }
