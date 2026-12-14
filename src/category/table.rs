@@ -358,6 +358,7 @@ pub(super) const TABLE: [Facts; 40] = [
         logic: Some(Logic::Stateless),
         flags: &[
             flag("upper_product", "Upper product"),
+            flag(Flag::SIGNED, "Signed"),
             flag("fma", "FMA (A×B+C)"),
         ],
         listed_as: "multipliers",
@@ -479,7 +480,7 @@ pub(super) const TABLE: [Facts; 40] = [
         plural: Some("Greater Than"),
         section: Section::Arithmetic,
         logic: Some(Logic::Stateless),
-        flags: &[flag("signed", "Signed")],
+        flags: &[flag(Flag::SIGNED, "Signed")],
         aliases: &["comparator", "gt"],
         listed_as: "comparators",
         probe: matched(90),
