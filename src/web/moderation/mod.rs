@@ -1,5 +1,5 @@
-//! The moderation log, for admins, where an edit's description
-//! or credits can be put back, and a deleted build restored.
+//! The moderation log, for moderators. Admins can also put back an
+//! edit's description or credits, and restore a deleted build.
 
 pub(crate) mod view;
 
@@ -18,11 +18,16 @@ use crate::{
     account::User,
     build::{Change, Restorable, revertible},
     store::{
-        activity::{self, Filter},
+        activity::{self, Filter, Search},
         builds, versions,
     },
     web::{
-        app_state::AppState, error::AppError, extractors::session::Admin,
+        app_state::AppState,
+        error::AppError,
+        extractors::{
+            fixi::Fixi,
+            session::{Admin, Moderator},
+        },
         moderation::view::ActivityLog,
     },
 };
@@ -43,6 +48,8 @@ const PAGE: i64 = 100;
 pub struct Shown {
     #[serde(default)]
     show: String,
+    #[serde(flatten)]
+    search: Search,
     /// The newest time to show, as a page's Older link gives it.
     before: Option<String>,
 }
@@ -58,10 +65,11 @@ impl Shown {
 /// is chosen.
 pub async fn show(
     State(state): State<AppState>,
-    Admin(viewer): Admin,
+    Moderator(viewer): Moderator,
+    Fixi(fixi): Fixi,
     Query(shown): Query<Shown>,
 ) -> Result<Response, AppError> {
-    render(&state, &viewer, &shown, "").await
+    render(&state, &viewer, &shown, "", fixi).await
 }
 
 /// What a revert sends: the detail to put back, and the log page it was
@@ -91,10 +99,16 @@ pub async fn revert(
                 "reverted an edit"
             );
             let filter = Filter::named(&form.shown.show);
-            let back = view::activity_href(filter, form.shown.before());
+            let back = view::activity_href(
+                &form.shown.search,
+                filter,
+                form.shown.before(),
+            );
             Ok(Redirect::to(&back).into_response())
         }
-        Err(message) => render(&state, &viewer, &form.shown, message).await,
+        Err(message) => {
+            render(&state, &viewer, &form.shown, message, false).await
+        }
     }
 }
 
@@ -112,14 +126,18 @@ pub async fn restore(
             .await?
             .map_or(other, |s| s.title());
         let message = format!("File already on the site as {name}");
-        return render(&state, &viewer, &shown, &message).await;
+        return render(&state, &viewer, &shown, &message, false).await;
     }
     if !builds::undelete(&state.db, &id, viewer.id).await? {
         let message = "Build not deleted";
-        return render(&state, &viewer, &shown, message).await;
+        return render(&state, &viewer, &shown, message, false).await;
     }
     tracing::info!(id, by = viewer.username, "restored a build");
-    let back = view::activity_href(Filter::named(&shown.show), shown.before());
+    let back = view::activity_href(
+        &shown.search,
+        Filter::named(&shown.show),
+        shown.before(),
+    );
     Ok(Redirect::to(&back).into_response())
 }
 
@@ -129,10 +147,26 @@ async fn render(
     viewer: &User,
     shown: &Shown,
     message: &str,
+    fixi: bool,
 ) -> Result<Response, AppError> {
     let db = &state.db;
     let filter = Filter::named(&shown.show);
-    let page = activity::page(db, filter, shown.before(), PAGE).await?;
+    let search = &shown.search;
+    if [&search.from, &search.to]
+        .into_iter()
+        .any(|d| !d.is_empty() && !crate::ingest::details::is_date(d))
+    {
+        return Err(AppError::BadRequest(
+            "Enter dates as YYYY-MM-DD.".to_owned(),
+        ));
+    }
+    if !search.to.is_empty() && search.from > search.to {
+        return Err(AppError::BadRequest(
+            "The start date must be on or before the end date.".to_owned(),
+        ));
+    }
+    let page = activity::page(db, viewer, filter, search, shown.before(), PAGE)
+        .await?;
     let mut users: HashMap<_, _> = User::all(db)
         .await?
         .into_iter()
@@ -161,12 +195,19 @@ async fn render(
     let log = ActivityLog {
         viewer,
         filter,
+        search,
         before: shown.before(),
         message,
         page: &page,
         users: &users,
         builds: &builds,
     };
+    if fixi {
+        let url = view::activity_href(search, filter, shown.before());
+        return Ok(
+            ([("FX-Replace-Url", url)], view::panel(&log)).into_response()
+        );
+    }
     Ok(view::activity(&log).into_response())
 }
 

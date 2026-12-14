@@ -220,6 +220,80 @@ document.addEventListener("input", (event) => {
 // Enter sends at once, so the pause's send is dropped.
 document.addEventListener("submit", () => clearTimeout(pause));
 
+// Selection belongs to one listing. A search or filter swap brings fresh
+// checkboxes, so Select all applies only to the results currently shown.
+const selectionBoxes = (form) =>
+  [...form.elements].filter((field) => field.matches('input[name="id"]'));
+
+const syncBuildSelection = () => {
+  const form = document.getElementById("build-selection");
+  if (!form) return;
+  const boxes = selectionBoxes(form);
+  const picked = boxes.filter((box) => box.checked);
+  const all = form.querySelector("[data-select-all]");
+  const clear = form.querySelector("[data-clear-selection]");
+  const zip = form.querySelector("[data-download-max]");
+  const edit = form.querySelector("[data-bulk-edit]");
+  const remove = form.querySelector("[data-bulk-delete]");
+  const zipMax = Number(zip.dataset.downloadMax);
+  const editMax = Number(form.dataset.editMax);
+  const tooManyEdits = picked.length > editMax;
+  const tooManyFiles = picked.length > zipMax;
+  all.hidden = false;
+  all.disabled = picked.length === boxes.length;
+  clear.hidden = false;
+  clear.disabled = picked.length === 0;
+  zip.disabled = picked.length === 0 || tooManyFiles;
+  if (edit) {
+    const dialog = document.getElementById("bulk-visibility");
+    const choices = dialog.querySelectorAll('input[name="visibility"]');
+    const save = dialog.querySelector('button[type="submit"]');
+    let hasChoice = false;
+    for (const option of choices) {
+      const current = picked.length > 0 &&
+        picked.every((box) => box.dataset.visibility === option.value);
+      option.disabled = current || picked.some((box) =>
+        !box.dataset.allowedVisibility.split(" ").includes(option.value)
+      );
+      if (!dialog.open) option.checked = current;
+      hasChoice ||= !option.disabled;
+    }
+    edit.disabled = picked.length === 0 || tooManyEdits || !hasChoice;
+    save.disabled = edit.disabled ||
+      ![...choices].some((option) => option.checked && !option.disabled);
+  }
+  if (remove) {
+    remove.disabled = picked.length === 0 || tooManyEdits ||
+      picked.some((box) => !box.hasAttribute("data-can-delete"));
+  }
+  let status = `${picked.length} selected`;
+  if (tooManyEdits && (edit || remove)) {
+    status += `. Select up to ${editMax} to edit or ${zipMax} to download.`;
+  } else if (tooManyFiles) {
+    status += `. Select up to ${zipMax} to download.`;
+  }
+  const count = form.querySelector("[data-selection-status]");
+  if (count.textContent !== status) count.textContent = status;
+};
+
+document.addEventListener("click", (event) => {
+  const control = event.target.closest("[data-select-all], [data-clear-selection]");
+  if (!control?.form?.matches("#build-selection")) return;
+  for (const box of selectionBoxes(control.form)) {
+    box.checked = control.hasAttribute("data-select-all");
+  }
+  syncBuildSelection();
+});
+document.addEventListener("change", (event) => {
+  if (event.target.form?.matches("#build-selection")) syncBuildSelection();
+});
+document.addEventListener("close", (event) => {
+  if (event.target.id === "bulk-visibility") syncBuildSelection();
+}, true);
+document.addEventListener("fx:swapped", syncBuildSelection);
+window.addEventListener("pageshow", syncBuildSelection);
+syncBuildSelection();
+
 document.addEventListener("fx:swapped", () => {
   for (const dialog of document.querySelectorAll("dialog[data-show]:not([open])")) {
     dialog.removeAttribute("data-show");

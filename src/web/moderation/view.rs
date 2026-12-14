@@ -9,14 +9,14 @@ use uuid::Uuid;
 use crate::{
     account::User,
     build::{self, Build, Change},
-    store::activity::{Event, Filter, Kind, Page},
+    store::activity::{Event, Filter, Kind, Page, Search},
     web::{
         href,
         ui::{
             Segment, Tone,
             icons::{self, icon},
             layout::base,
-            page_header, segmented,
+            page_header, segmented_with_target,
             text::{self, long_date},
         },
     },
@@ -26,6 +26,7 @@ use crate::{
 pub struct ActivityLog<'a> {
     pub viewer: &'a User,
     pub filter: Filter,
+    pub search: &'a Search,
     /// The newest time the page shows, when it is an older page.
     pub before: Option<&'a str>,
     /// Why a revert was refused; empty for none.
@@ -37,25 +38,90 @@ pub struct ActivityLog<'a> {
     pub builds: &'a HashMap<String, Build>,
 }
 
-/// The log's address for `filter`, from time `before` if given.
-pub fn activity_href(filter: Filter, before: Option<&str>) -> String {
-    let mut query = Vec::new();
+fn fields(search: &Search) -> [(&'static str, &str); 4] {
+    [
+        ("user", &search.user),
+        ("uploader", &search.uploader),
+        ("from", &search.from),
+        ("to", &search.to),
+    ]
+}
+
+/// Keep the other filters when switching event kind or paging back.
+pub fn activity_href(
+    search: &Search,
+    filter: Filter,
+    before: Option<&str>,
+) -> String {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    for (name, value) in fields(search) {
+        if !value.is_empty() {
+            query.append_pair(name, value);
+        }
+    }
     if filter != Filter::All {
-        query.push(format!("show={}", filter.name()));
+        query.append_pair("show", filter.name());
     }
     if let Some(before) = before {
-        query.push(format!("before={before}"));
+        query.append_pair("before", before);
     }
+    let query = query.finish();
     if query.is_empty() {
         "/log".to_owned()
     } else {
-        format!("/log?{}", query.join("&"))
+        format!("/log?{query}")
+    }
+}
+
+pub(crate) fn by_user(search: &Search, filter: Filter, user: &User) -> String {
+    let search = Search {
+        user: user.username.clone(),
+        ..search.clone()
+    };
+    activity_href(&search, filter, None)
+}
+
+const PANEL: &str = "#activity";
+
+fn search_form(log: &ActivityLog) -> Markup {
+    let s = log.search;
+    html! {
+        div class="mb-4 flex flex-wrap items-end gap-3" {
+            form method="get" action="/log" class="contents" fx-action="/log" fx-target=(PANEL) {
+                input type="hidden" name="show" value=(log.filter.name());
+                label class="field" {
+                    span { "Actions by" }
+                    input type="search" class="input" name="user" value=(s.user) placeholder="Username";
+                }
+                label class="field" {
+                    span { "Builds uploaded by" }
+                    input type="search" class="input" name="uploader" value=(s.uploader) placeholder="Username";
+                }
+                label class="field" {
+                    span { "From (UTC)" }
+                    input type="date" class="input" name="from" value=(s.from);
+                }
+                label class="field" {
+                    span { "Through (UTC)" }
+                    input type="date" class="input" name="to" value=(s.to);
+                }
+                button type="submit" class="btn btn-primary" { "Filter" }
+            }
+            a href="/log" fx-action="/log" fx-target=(PANEL) class="btn btn-quiet" { "Clear filters" }
+        }
+        p class="mb-4 text-muted" role="status" {
+            (text::count(log.page.total, "matching event"))
+        }
     }
 }
 
 /// The moderation log, with a button for each kind of event it can show
 /// alone.
 pub fn activity(log: &ActivityLog) -> Markup {
+    base(Some(log.viewer), "Moderation log", "/log", &panel(log))
+}
+
+pub fn panel(log: &ActivityLog) -> Markup {
     // The events in runs of one day each.
     let mut days: Vec<(&str, Vec<&Event>)> = Vec::new();
     for event in &log.page.events {
@@ -69,25 +135,20 @@ pub fn activity(log: &ActivityLog) -> Markup {
         .into_iter()
         .map(|filter| Segment {
             label: filter.label(),
-            href: activity_href(filter, None),
+            href: activity_href(log.search, filter, None),
             chosen: filter == log.filter,
             count: None,
         })
         .collect();
-    base(
-        Some(log.viewer),
-        "Moderation log",
-        "/log",
-        &html! {
+    html! {
+        div id="activity" {
             (page_header(
                 "Moderation log",
-                "Accounts made, builds uploaded, details edited, files downloaded, and builds deleted, newest first. Times are UTC.",
+                "Account sign-ups, build activity, and upload restrictions, newest first. Times are UTC.",
                 log.message,
             ))
-            nav aria-label="Events" class="mb-6" { (segmented(&filters)) }
-            @if days.is_empty() {
-                p class="text-muted" { "Nothing yet." }
-            }
+            nav aria-label="Events" class="mb-6" { (segmented_with_target(&filters, Some(PANEL))) }
+            (search_form(log))
             div class="flex max-w-calm flex-col gap-8" {
                 @for (day, events) in &days {
                     section {
@@ -101,10 +162,11 @@ pub fn activity(log: &ActivityLog) -> Markup {
                 }
             }
             @if let Some(older) = &log.page.older {
-                a href=(activity_href(log.filter, Some(older))) class="btn btn-quiet mt-8" { "Older" }
+                @let url = activity_href(log.search, log.filter, Some(older));
+                a href=(url) fx-action=(url) fx-target=(PANEL) class="btn btn-quiet mt-8" { "Older" }
             }
-        },
-    )
+        }
+    }
 }
 
 /// The icon and its colours for an event of `kind`.
@@ -118,6 +180,8 @@ fn mark(kind: Kind) -> (&'static str, &'static str) {
         Kind::Download => (icons::DOWNLOAD, "bg-other text-on-other"),
         Kind::Delete => (icons::TRASH, Tone::Bad.class()),
         Kind::Restore => (icons::UNDO, Tone::Good.class()),
+        Kind::RestrictUploads => (icons::LOCK, Tone::Bad.class()),
+        Kind::RestoreUploads => (icons::UPLOAD, Tone::Good.class()),
     }
 }
 
@@ -126,6 +190,7 @@ fn mark(kind: Kind) -> (&'static str, &'static str) {
 fn row(log: &ActivityLog, event: &Event) -> Markup {
     let (mark_icon, colours) = mark(event.kind);
     let who = event.user.and_then(|id| log.users.get(&id));
+    let target = event.account.and_then(|id| log.users.get(&id));
     let build = event.schematic.as_deref().map(|id| build_link(log, id));
     let version = event.version.unwrap_or(1);
     let time = event.at.get(11..16).unwrap_or_default();
@@ -141,6 +206,10 @@ fn row(log: &ActivityLog, event: &Event) -> Markup {
                         Kind::Upload => {
                             @if who.is_some() {
                                 (account(who)) " uploaded " (build.unwrap_or_default())
+                                @if let Some(user) = who {
+                                    " "
+                                    a class="text-meta" href=(href::search(&format!("uploader:{}", user.username))) { "Find uploads" }
+                                }
                             } @else {
                                 (build.unwrap_or_default()) " was imported"
                             }
@@ -161,6 +230,15 @@ fn row(log: &ActivityLog, event: &Event) -> Markup {
                             (restore_button(log, event))
                         }
                         Kind::Restore => { (account(who)) " restored " (build.unwrap_or_default()) }
+                        Kind::RestrictUploads => { (account(who)) " restricted uploads for " (account(target)) }
+                        Kind::RestoreUploads => { (account(who)) " restored uploads for " (account(target)) }
+                    }
+                }
+                @if let Some(actor) = who
+                    && !actor.username.eq_ignore_ascii_case(log.search.user.trim()) {
+                    @let url = by_user(log.search, log.filter, actor);
+                    a class="text-meta" href=(url) fx-action=(url) fx-target=(PANEL) {
+                        "Filter by " (actor.username)
                     }
                 }
                 @if let Some(note) = note(event, version) {
@@ -187,8 +265,9 @@ fn note(event: &Event, version: i64) -> Option<String> {
         | Kind::Upload
         | Kind::Edit
         | Kind::Delete
-        | Kind::Restore => None,
-        Kind::Version => event.detail.clone(),
+        | Kind::Restore
+        | Kind::RestoreUploads => None,
+        Kind::Version | Kind::RestrictUploads => event.detail.clone(),
         Kind::Download => Some(match event.detail.as_deref() {
             Some("part") => format!("A stacking part, version {version}"),
             Some("version") => format!("Earlier version {version}"),
@@ -243,12 +322,20 @@ fn undo_button(
     label: &str,
     title: &str,
 ) -> Markup {
+    if !log.viewer.is_admin() {
+        return html! {};
+    }
     html! {
         form action=(action) method="post" class="inline" {
             @if let Some(detail) = detail {
                 input type="hidden" name="detail" value=(detail);
             }
             input type="hidden" name="show" value=(log.filter.name());
+            @for (name, value) in fields(log.search) {
+                @if !value.is_empty() {
+                    input type="hidden" name=(name) value=(value);
+                }
+            }
             @if let Some(before) = log.before {
                 input type="hidden" name="before" value=(before);
             }

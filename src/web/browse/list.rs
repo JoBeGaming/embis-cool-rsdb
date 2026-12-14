@@ -94,7 +94,7 @@ async fn index(
     fixi: bool,
     viewer: Option<&User>,
 ) -> Result<Response, AppError> {
-    let all = builds::visible(&state.db, viewer).await?;
+    let all = builds::public(&state.db).await?;
     let categories = Category::all();
     let viewing = viewing(&state.db, viewer).await?;
     // A category's tile counts its verified builds, unaligned too, as its
@@ -185,14 +185,26 @@ fn recent(all: &[Build]) -> Vec<(&Build, usize)> {
 /// The builds a search, category, and tags find, with the menu of
 /// categories. Through fixi, as a search is typed, only the part below the
 /// search, with the search's address.
-async fn listing(
+pub(super) async fn listing(
     state: &AppState,
     query: HomeQuery,
     fixi: bool,
     viewer: Option<&User>,
 ) -> Result<Response, AppError> {
     let terms = search::parse(&query.q);
-    let all = builds::visible(&state.db, viewer).await?;
+    let all = if let Some(visibility) = query.hidden {
+        if let Some(viewer) = viewer {
+            let mut all = builds::all(&state.db).await?;
+            all.retain(|s| {
+                s.entry.visibility == visibility && viewer.manages_hidden(s)
+            });
+            all
+        } else {
+            Vec::new()
+        }
+    } else {
+        builds::public(&state.db).await?
+    };
     let total = all.len();
     // A build places among every build like it, whatever is searched for.
     let places = screen::places(&all);
@@ -228,6 +240,7 @@ async fn listing(
         title: title(&query),
         rows: &rows,
         viewing: &viewing,
+        viewer,
     };
     // A search as it is typed redraws only the results, and puts the
     // search in the address, so Back and reloading keep it.
